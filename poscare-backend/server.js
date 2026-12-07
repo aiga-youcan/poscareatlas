@@ -579,20 +579,4 @@ app.post('/api/requests', (req, res) => {
       warrantyEndDate.setUTCFullYear(warrantyEndDate.getUTCFullYear() + 1);
       term = {
         serial_number: serial,
-                model: typeof item.model === 'string' ? item.model.trim() : '',
-        // تأكد واش كاينين شي حقول أخرى هنا بحال serialNumber أو quantity
-      }));
-
-      // وهنا باقي الكود ديال حفظ البيانات فالقاعدة أو إرسال الرد res.json(...)
-    } catch (error) {
-      console.error(error);
-      res.status(500).json({ error: 'Erreur serveur' });
-    }
-  });
-
-  const PORT = process.env.PORT || 5000;
-  app.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
-  });
-
-
+        model: typeof item.model === 'string' ? item.model.trim() : ''
