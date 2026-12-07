@@ -99,7 +99,7 @@ const TRANSLATIONS = {
     terminalReadyToast: "Terminal prêt à expédier.", terminalShippedToast: "Terminal expédié.",
     deliveryConfirmedToast: "Livraison confirmée.", diagnosisSavedToast: "Diagnostic enregistré.",
     requestUpdateSuccess: "Demande mise à jour.", transitionRejected: "Cette transition n’est pas autorisée.",
-    serverConnectionError: "Impossible de joindre le serveur local. Vérifiez qu’il fonctionne sur le port 5000.",
+    serverConnectionError: "Impossible de joindre le serveur. Réessayez dans quelques secondes.",
     invalidCredentials: "Adresse e-mail ou mot de passe incorrect.", accountCreateError: "Impossible de créer le compte.",
     detailsLoadError: "Impossible de charger les détails.", updateFailed: "Échec de la mise à jour.",
     diagnosisSaveError: "Impossible d’enregistrer le diagnostic.", missingSerialError: "Saisissez au moins un numéro de série.",
@@ -218,7 +218,7 @@ const TRANSLATIONS = {
     terminalReadyToast: "Terminal is ready to ship.", terminalShippedToast: "Terminal shipped.",
     deliveryConfirmedToast: "Delivery confirmed.", diagnosisSavedToast: "Diagnosis saved.",
     requestUpdateSuccess: "Request updated.", transitionRejected: "This transition is not allowed.",
-    serverConnectionError: "Unable to reach the local server. Check that it is running on port 5000.",
+    serverConnectionError: "Unable to reach the server. Please try again in a few seconds.",
     invalidCredentials: "Incorrect email or password.", accountCreateError: "Unable to create the account.",
     detailsLoadError: "Unable to load details.", updateFailed: "Update failed.",
     diagnosisSaveError: "Unable to save the diagnosis.", missingSerialError: "Enter at least one serial number.",
@@ -336,7 +336,7 @@ const TRANSLATIONS = {
     terminalReadyToast: "الجهاز جاهز للشحن.", terminalShippedToast: "تم شحن الجهاز.",
     deliveryConfirmedToast: "تم تأكيد التسليم.", diagnosisSavedToast: "تم حفظ التشخيص.",
     requestUpdateSuccess: "تم تحديث الطلب.", transitionRejected: "هذا الانتقال غير مسموح.",
-    serverConnectionError: "تعذر الاتصال بالخادم المحلي. تحقق من تشغيله على المنفذ 5000.",
+    serverConnectionError: "تعذر الاتصال بالخادم. يرجى المحاولة بعد ثوانٍ.",
     invalidCredentials: "البريد الإلكتروني أو كلمة المرور غير صحيحة.", accountCreateError: "تعذر إنشاء الحساب.",
     detailsLoadError: "تعذر تحميل التفاصيل.", updateFailed: "تعذر تحديث الحالة.",
     diagnosisSaveError: "تعذر حفظ التشخيص.", missingSerialError: "أدخل رقماً تسلسلياً واحداً على الأقل.",
@@ -875,15 +875,23 @@ export default function App() {
     try {
       const body = {
         new_status: newStatus,
+        status: newStatus,
         user_name: `${user.name} (${user.role})`,
         ...transitionData
       };
 
-      const res = await apiFetch(`${API_BASE}/repairs/${repairId}/transition`, {
+      let res = await apiFetch(`${API_BASE}/repairs/${repairId}/transition`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body)
       });
+      if (res.status === 404 || res.status === 405) {
+        res = await apiFetch(`${API_BASE}/repairs/${repairId}/status`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+      }
       if (res.ok) {
         await loadData();
         await fetchNotifications();
