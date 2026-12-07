@@ -14,11 +14,18 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 
 const DB_FILE = path.join(__dirname, 'db.json');
 const sessions = new Map();
 
+const DEFAULT_USERS = [
+  { id: 101, name: 'Agent Réception', email: 'reception@poscare.ma', password: '123456', role: 'Reception', partner_id: null },
+  { id: 102, name: 'Technicien Atelier', email: 'tech@poscare.ma', password: '123456', role: 'Technician', partner_id: null },
+  { id: 103, name: 'Responsable SAV', email: 'manager@poscare.ma', password: '123456', role: 'Manager', partner_id: null },
+  { id: 104, name: 'Atlas Payments', email: 'partner@poscare.ma', password: '123456', role: 'Partner', partner_id: 1 }
+];
+
 // Initialiser la base de données locale complète (db.json)
 function readDB() {
   if (!fs.existsSync(DB_FILE)) {
     const initialData = {
-      users: [],
+      users: [...DEFAULT_USERS],
       partners: [
         { id: 1, name: 'Atlas Payments' },
         { id: 2, name: 'CMI / Banques' }
@@ -49,10 +56,22 @@ function readDB() {
     fs.writeFileSync(DB_FILE, JSON.stringify(initialData, null, 2));
     return initialData;
   }
+
   const data = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
   ['users', 'partners', 'problem_list', 'part_list', 'terminals', 'repair_requests', 'repairs', 'status_history', 'parts_used', 'notifications'].forEach(key => {
     if (!Array.isArray(data[key])) data[key] = [];
   });
+
+  // Garantir que les comptes par défaut existent toujours
+  let addedDefault = false;
+  DEFAULT_USERS.forEach(defUser => {
+    if (!data.users.some(u => u.email.toLowerCase() === defUser.email.toLowerCase())) {
+      data.users.push({ ...defUser });
+      addedDefault = true;
+    }
+  });
+  if (addedDefault) writeDB(data);
+
   return data;
 }
 
@@ -108,12 +127,45 @@ function normalizeStatus(status) {
   return map[key] || raw;
 }
 
+function formatHistoryEntry(entry) {
+  const st = normalizeStatus(entry.new_status || entry.status);
+  const actor = entry.changed_by || entry.actor_name || entry.user_name || 'Système';
+  const dateStr = entry.created_at || entry.timestamp || new Date().toISOString();
+  return {
+    ...entry,
+    status: st,
+    new_status: st,
+    changed_by: actor,
+    actor_name: actor,
+    user_name: actor,
+    created_at: dateStr,
+    timestamp: dateStr
+  };
+}
+
+function normalizedRole(role) {
+  return String(role || '').trim().toLowerCase();
+}
+
 function isPartnerRequest(req) {
   return req.user && normalizedRole(req.user.role) === 'partner';
 }
 
 function partnerOwns(req, partnerId) {
   return !isPartnerRequest(req) || String(req.user.partner_id) === String(partnerId);
+}
+
+// Middleware d'autorisation par rôle côté Backend
+function requireRole(...allowedRoles) {
+  return (req, res, next) => {
+    if (!req.user) return res.status(401).json({ error: 'Authentification requise.' });
+    const userRole = normalizedRole(req.user.role);
+    const allowed = allowedRoles.map(r => normalizedRole(r));
+    if (!allowed.includes(userRole)) {
+      return res.status(403).json({ error: 'Accès refusé pour votre rôle.' });
+    }
+    next();
+  };
 }
 
 function createSession(user) {
@@ -167,10 +219,6 @@ function addNotification(db, role, repair, partnerId, title, message) {
     is_read: false,
     created_at: new Date().toISOString()
   });
-}
-
-function normalizedRole(role) {
-  return String(role || '').trim().toLowerCase();
 }
 
 function notificationRole(notification) {
@@ -233,8 +281,8 @@ function userCanTransition(role, currentStatus, nextStatus) {
       'Awaiting approval': ['Technician', 'Manager']
     },
     'Awaiting approval': {
-      Repairing: ['Partner'],
-      'Ready to ship': ['Partner']
+      Repairing: ['Partner', 'Manager'],
+      'Ready to ship': ['Partner', 'Manager']
     },
     Repairing: { 'QC check': ['Technician', 'Manager'] },
     'QC check': {
@@ -312,6 +360,7 @@ app.post('/api/login', (req, res) => {
   res.json(getPublicUser(user, db));
 });
 
+// Protection globale des routes /api
 app.use('/api', (req, res, next) => {
   const authorization = req.get('authorization') || '';
   const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
@@ -489,7 +538,7 @@ app.get('/api/repairs', (req, res) => {
       previous_repair_count: Math.max(0, db.repairs.filter(entry => entry.serial_number === r.serial_number).length - 1),
       is_under_warranty: isUnderWarranty(t),
       warranty_days_remaining: warrantyDaysRemaining(t),
-      status_history: db.status_history.filter(event => event.repair_id === r.id)
+      status_history: db.status_history.filter(event => event.repair_id === r.id).map(formatHistoryEntry)
     };
   });
   enriched.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
@@ -500,14 +549,14 @@ app.get('/api/repairs', (req, res) => {
 app.get('/api/repairs/:id', (req, res) => {
   const { id } = req.params;
   const db = readDB();
-  const r = db.repairs.find(rep => rep.id === id);
+  const r = db.repairs.find(rep => String(rep.id) === String(id));
   if (!r) return res.status(404).json({ error: "Not found" });
 
   const t = db.terminals.find(term => term.serial_number === r.serial_number) || {};
   if (!partnerOwns(req, t.partner_id)) return res.status(404).json({ error: "Not found" });
   const p = db.partners.find(part => part.id === t.partner_id);
   const pl = db.problem_list.find(prob => prob.id === r.reported_problem_id);
-  const statusHistory = db.status_history.filter(h => h.repair_id === id);
+  const statusHistory = db.status_history.filter(h => h.repair_id === id).map(formatHistoryEntry);
   const partsUsed = db.parts_used
     .filter(pu => pu.repair_id === id)
     .map(pu => {
@@ -534,10 +583,9 @@ app.get('/api/repairs/:id', (req, res) => {
   });
 });
 
-// 6. CRÉER DEMANDE MULTI-TPE + DÉTECTION DÉJÀ RÉPARÉ
-app.post('/api/requests', (req, res) => {
+// 6. CRÉER DEMANDE MULTI-TPE (Partenaire uniquement)
+app.post('/api/requests', requireRole('Partner'), (req, res) => {
   const { items } = req.body;
-  if (req.user.role !== 'Partner') return res.status(403).json({ error: 'Seul un partenaire peut créer une demande.' });
   if (!Array.isArray(items) || items.length === 0 || items.some(item =>
     !item || typeof item.serial_number !== 'string' || !item.serial_number.trim())) {
     return res.status(400).json({ error: "Ajoutez au moins un terminal !" });
@@ -570,9 +618,8 @@ app.post('/api/requests', (req, res) => {
   items.forEach((item, i) => {
     const serial = item.serial_number.trim();
     let term = db.terminals.find(t => t.serial_number.toLowerCase() === serial.toLowerCase());
-    if (term && String(term.partner_id) !== String(partner_id)) {
-      return;
-    }
+    if (term && String(term.partner_id) !== String(partner_id)) return;
+
     if (!term) {
       const purchaseDate = typeof item.purchase_date === 'string' && !Number.isNaN(Date.parse(item.purchase_date))
         ? new Date(`${item.purchase_date.slice(0, 10)}T00:00:00Z`)
@@ -603,14 +650,14 @@ app.post('/api/requests', (req, res) => {
     };
     db.repairs.push(newRepair);
 
-    db.status_history.push({
+    db.status_history.push(formatHistoryEntry({
       id: `HIST-${Date.now()}-${i + 1}`,
       repair_id: repairId,
       status: 'Submitted',
       note: 'Demande soumise par le partenaire',
       changed_by: req.user.name,
       created_at: requestCreatedAt
-    });
+    }));
 
     addNotification(
       db,
@@ -628,18 +675,20 @@ app.post('/api/requests', (req, res) => {
   res.status(201).json({ request_id: requestId, repairs: createdRepairs });
 });
 
-// 7. METTRE À JOUR LE STATUT D'UNE RÉPARATION
-app.put('/api/repairs/:id/status', (req, res) => {
+// 7. METTRE À JOUR LE STATUT (Contrôle d'accès strict par rôle côté Backend)
+function handleStatusUpdate(req, res) {
   const { id } = req.params;
-  const { status, note, quote } = req.body;
-  const nextStatus = normalizeStatus(status);
+  const rawStatus = req.body.status || req.body.new_status || req.body.newStatus;
+  const note = req.body.note || req.body.comment || '';
+  const quote = req.body.quote;
+  const nextStatus = normalizeStatus(rawStatus);
 
   if (!VALID_STATUSES.includes(nextStatus)) {
-    return res.status(400).json({ error: 'Statut invalide.' });
+    return res.status(400).json({ error: `Statut invalide: ${rawStatus}` });
   }
 
   const db = readDB();
-  const repair = db.repairs.find(r => r.id === id);
+  const repair = db.repairs.find(r => String(r.id) === String(id));
   if (!repair) return res.status(404).json({ error: 'Réparation introuvable.' });
 
   const terminal = db.terminals.find(t => t.serial_number === repair.serial_number) || {};
@@ -649,7 +698,7 @@ app.put('/api/repairs/:id/status', (req, res) => {
 
   const currentStatus = normalizeStatus(repair.status);
   if (!userCanTransition(req.user.role, currentStatus, nextStatus)) {
-    return res.status(403).json({ error: `Transition non autorisée de "${currentStatus}" vers "${nextStatus}".` });
+    return res.status(403).json({ error: `Transition non autorisée de "${currentStatus}" vers "${nextStatus}" pour le rôle ${req.user.role}.` });
   }
 
   repair.status = nextStatus;
@@ -658,31 +707,35 @@ app.put('/api/repairs/:id/status', (req, res) => {
     repair.quote = quote;
   }
 
-  db.status_history.push({
+  db.status_history.push(formatHistoryEntry({
     id: `HIST-${Date.now()}`,
     repair_id: repair.id,
+    old_status: currentStatus,
     status: nextStatus,
-    note: note || '',
+    note,
     changed_by: req.user.name,
     created_at: repair.updated_at
-  });
+  }));
 
   notifyRepairStatus(db, repair, terminal, currentStatus, nextStatus, req.user.name);
   writeDB(db);
 
   res.json({ success: true, repair });
-});
+}
 
-// 8. AJOUTER DES PIÈCES DÉTACHÉES À UNE RÉPARATION
-app.post('/api/repairs/:id/parts', (req, res) => {
+app.put('/api/repairs/:id/status', handleStatusUpdate);
+app.patch('/api/repairs/:id/status', handleStatusUpdate);
+app.post('/api/repairs/:id/status', handleStatusUpdate);
+app.put('/api/repairs/:id', handleStatusUpdate);
+app.patch('/api/repairs/:id', handleStatusUpdate);
+
+// 8. AJOUTER DES PIÈCES DÉTACHÉES (Technicien ou Manager uniquement)
+app.post('/api/repairs/:id/parts', requireRole('Technician', 'Manager'), (req, res) => {
   const { id } = req.params;
   const { part_id, quantity } = req.body;
-  if (!['Technician', 'Manager'].includes(req.user.role)) {
-    return res.status(403).json({ error: 'Seul un technicien ou manager peut ajouter des pièces.' });
-  }
 
   const db = readDB();
-  const repair = db.repairs.find(r => r.id === id);
+  const repair = db.repairs.find(r => String(r.id) === String(id));
   if (!repair) return res.status(404).json({ error: 'Réparation introuvable.' });
 
   const part = db.part_list.find(p => String(p.id) === String(part_id));
@@ -702,8 +755,8 @@ app.post('/api/repairs/:id/parts', (req, res) => {
   res.status(201).json(entry);
 });
 
-// 9. IMPORT EXCEL DES TERMINAUX
-app.post('/api/terminals/import', upload.single('file'), (req, res) => {
+// 9. IMPORT EXCEL DES TERMINAUX (Réception, Manager ou Partenaire)
+app.post('/api/terminals/import', requireRole('Reception', 'Manager', 'Partner'), upload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Aucun fichier Excel fourni.' });
   const db = readDB();
   const workbook = xlsx.read(req.file.buffer, { type: 'buffer' });
@@ -725,7 +778,7 @@ app.post('/api/terminals/import', upload.single('file'), (req, res) => {
         batch_number: String(row.batch_number || 'LOT-IMPORT').trim(),
         purchase_date: purchaseDate,
         warranty_end_date: row.warranty_end_date || warrantyEnd.toISOString().slice(0, 10),
-        partner_id: Number(row.partner_id) || req.user.partner_id || 1
+        partner_id: isPartnerRequest(req) ? req.user.partner_id : (Number(row.partner_id) || 1)
       });
       imported++;
     }
@@ -733,6 +786,12 @@ app.post('/api/terminals/import', upload.single('file'), (req, res) => {
 
   writeDB(db);
   res.json({ success: true, imported });
+});
+
+// 10. GESTION DES UTILISATEURS (Manager uniquement)
+app.get('/api/users', requireRole('Manager'), (req, res) => {
+  const db = readDB();
+  res.json(db.users.map(({ password, ...safeUser }) => safeUser));
 });
 
 const PORT = process.env.PORT || 5000;
