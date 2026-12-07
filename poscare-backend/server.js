@@ -579,4 +579,5 @@ app.post('/api/requests', (req, res) => {
       warrantyEndDate.setUTCFullYear(warrantyEndDate.getUTCFullYear() + 1);
       term = {
         serial_number: serial,
-        model: typeof item.model === 'string
+        model: typeof item.model === 'string' ? item.model.trim() : ''
+
