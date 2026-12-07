@@ -546,6 +546,7 @@ app.post('/api/requests', (req, res) => {
   const db = readDB();
   const partner_id = req.user.partner_id;
   if (partner_id == null) return res.status(403).json({ error: 'Aucun partenaire associé à ce compte.' });
+
   for (const item of items) {
     const serial = item.serial_number.trim();
     const existingTerminal = db.terminals.find(entry => entry.serial_number.toLowerCase() === serial.toLowerCase());
@@ -559,6 +560,7 @@ app.post('/api/requests', (req, res) => {
       return res.status(400).json({ error: `Le modèle et la date d’achat sont requis pour le nouveau terminal ${serial}.` });
     }
   }
+
   const requestId = `REQ-${Date.now()}`;
   const requestCreatedAt = new Date().toISOString();
   db.repair_requests.push({ id: requestId, partner_id, created_at: requestCreatedAt });
@@ -579,4 +581,161 @@ app.post('/api/requests', (req, res) => {
       warrantyEndDate.setUTCFullYear(warrantyEndDate.getUTCFullYear() + 1);
       term = {
         serial_number: serial,
-        model: typeof item.model === 'string' ? item.model.trim() : ''
+        model: typeof item.model === 'string' ? item.model.trim() : 'Feitian F20',
+        batch_number: item.batch_number || 'LOT-2026',
+        purchase_date: purchaseDate.toISOString().slice(0, 10),
+        warranty_end_date: warrantyEndDate.toISOString().slice(0, 10),
+        partner_id
+      };
+      db.terminals.push(term);
+    }
+
+    const repairId = `REP-${Date.now()}-${i + 1}`;
+    const newRepair = {
+      id: repairId,
+      request_id: requestId,
+      serial_number: term.serial_number,
+      reported_problem_id: Number(item.reported_problem_id) || 1,
+      description: item.description || '',
+      status: 'Submitted',
+      created_at: requestCreatedAt,
+      updated_at: requestCreatedAt
+    };
+    db.repairs.push(newRepair);
+
+    db.status_history.push({
+      id: `HIST-${Date.now()}-${i + 1}`,
+      repair_id: repairId,
+      status: 'Submitted',
+      note: 'Demande soumise par le partenaire',
+      changed_by: req.user.name,
+      created_at: requestCreatedAt
+    });
+
+    addNotification(
+      db,
+      'Reception',
+      newRepair,
+      null,
+      'Nouvelle demande de réparation',
+      `Nouveau ticket soumis pour le terminal ${term.serial_number}.`
+    );
+
+    createdRepairs.push(newRepair);
+  });
+
+  writeDB(db);
+  res.status(201).json({ request_id: requestId, repairs: createdRepairs });
+});
+
+// 7. METTRE À JOUR LE STATUT D'UNE RÉPARATION
+app.put('/api/repairs/:id/status', (req, res) => {
+  const { id } = req.params;
+  const { status, note, quote } = req.body;
+  const nextStatus = normalizeStatus(status);
+
+  if (!VALID_STATUSES.includes(nextStatus)) {
+    return res.status(400).json({ error: 'Statut invalide.' });
+  }
+
+  const db = readDB();
+  const repair = db.repairs.find(r => r.id === id);
+  if (!repair) return res.status(404).json({ error: 'Réparation introuvable.' });
+
+  const terminal = db.terminals.find(t => t.serial_number === repair.serial_number) || {};
+  if (!partnerOwns(req, terminal.partner_id)) {
+    return res.status(403).json({ error: 'Accès non autorisé.' });
+  }
+
+  const currentStatus = normalizeStatus(repair.status);
+  if (!userCanTransition(req.user.role, currentStatus, nextStatus)) {
+    return res.status(403).json({ error: `Transition non autorisée de "${currentStatus}" vers "${nextStatus}".` });
+  }
+
+  repair.status = nextStatus;
+  repair.updated_at = new Date().toISOString();
+  if (quote && typeof quote === 'object') {
+    repair.quote = quote;
+  }
+
+  db.status_history.push({
+    id: `HIST-${Date.now()}`,
+    repair_id: repair.id,
+    status: nextStatus,
+    note: note || '',
+    changed_by: req.user.name,
+    created_at: repair.updated_at
+  });
+
+  notifyRepairStatus(db, repair, terminal, currentStatus, nextStatus, req.user.name);
+  writeDB(db);
+
+  res.json({ success: true, repair });
+});
+
+// 8. AJOUTER DES PIÈCES DÉTACHÉES À UNE RÉPARATION
+app.post('/api/repairs/:id/parts', (req, res) => {
+  const { id } = req.params;
+  const { part_id, quantity } = req.body;
+  if (!['Technician', 'Manager'].includes(req.user.role)) {
+    return res.status(403).json({ error: 'Seul un technicien ou manager peut ajouter des pièces.' });
+  }
+
+  const db = readDB();
+  const repair = db.repairs.find(r => r.id === id);
+  if (!repair) return res.status(404).json({ error: 'Réparation introuvable.' });
+
+  const part = db.part_list.find(p => String(p.id) === String(part_id));
+  if (!part) return res.status(404).json({ error: 'Pièce introuvable.' });
+
+  const entry = {
+    id: `PU-${Date.now()}`,
+    repair_id: id,
+    part_id: part.id,
+    quantity: Math.max(1, Number(quantity) || 1),
+    added_by: req.user.name,
+    created_at: new Date().toISOString()
+  };
+  db.parts_used.push(entry);
+  writeDB(db);
+
+  res.status(201).json(entry);
+});
+
+// 9. IMPORT EXCEL DES TERMINAUX
+app.post('/api/terminals/import', upload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'Aucun fichier Excel fourni.' });
+  const db = readDB();
+  const workbook = xlsx.read(req.file.buffer, { type: 'buffer' });
+  const sheet = workbook.Sheets[workbook.SheetNames[0]];
+  const rows = xlsx.utils.sheet_to_json(sheet);
+
+  let imported = 0;
+  rows.forEach(row => {
+    const serial = String(row.serial_number || row.Serial || row.SN || '').trim();
+    if (!serial) return;
+    const exists = db.terminals.find(t => t.serial_number.toLowerCase() === serial.toLowerCase());
+    if (!exists) {
+      const purchaseDate = row.purchase_date || new Date().toISOString().slice(0, 10);
+      const warrantyEnd = new Date(purchaseDate);
+      warrantyEnd.setFullYear(warrantyEnd.getFullYear() + 1);
+      db.terminals.push({
+        serial_number: serial,
+        model: String(row.model || 'Feitian F20').trim(),
+        batch_number: String(row.batch_number || 'LOT-IMPORT').trim(),
+        purchase_date: purchaseDate,
+        warranty_end_date: row.warranty_end_date || warrantyEnd.toISOString().slice(0, 10),
+        partner_id: Number(row.partner_id) || req.user.partner_id || 1
+      });
+      imported++;
+    }
+  });
+
+  writeDB(db);
+  res.json({ success: true, imported });
+});
+
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, () => {
+  console.log(`PosCare Backend running on port ${PORT}`);
+});
